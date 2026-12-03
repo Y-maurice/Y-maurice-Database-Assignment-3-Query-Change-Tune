@@ -122,3 +122,23 @@ I first ran the script from the task that creates the production indexes, so the
 **Fix:** `PaidAtUtc >= '2026-10-01'`. Payments with a NULL date are excluded just as before, because the replacement date was outside the range, so the result is identical.
 
 Other common ways to cause the same problem: a leading wildcard (`LIKE '%x'`)
+
+
+## Task 10 - Numbers or GUIDs for ids?
+
+ use numbers (`int` / `bigint IDENTITY` or a SEQUENCE) as the default. Use GUIDs when ids must be created outside the database or must be globally unique (between many servers), and then use sequential ones.
+
+| | Number (int/bigint) | GUID (`NEWID()`) | Sequential GUID (`NEWSEQUENTIALID()`) |
+|---|---|---|---|
+| Size | 4 / 8 bytes | 16 bytes | 16 bytes |
+| Insert pattern | always at the end of the index | random place in the index | mostly at the end |
+| Page splits / fragmentation | none | many | few |
+| Readable and easy to debug | yes | no | no |
+| Merging data from several systems | collisions | safe | safe |
+| Guessable (`/student/1001`, `/1002`) | yes | no | partly predictable |
+
+**Numbers:** small, fast, sequential, so new rows are appended to the clustered index and indexes stay small. Downsides: the database must hand them out, they are guessable and reveal how many rows exist, they collide when merging databases, `int` runs out at about 2.1 billion, and gaps appear (see Task 3).
+
+**GUIDs:** can be generated anywhere without a round trip, are unique across systems and cannot be guessed. Downsides: they are 16 bytes and random, so each insert lands in a random page of the clustered index. This causes page splits, fragmentation, poor cache use and larger indexes, and writes become slower as the table grows.
+
+**Sequential GUID:** keeps global uniqueness but increases over time, so inserts behave almost like numbers. `NEWSEQUENTIALID()` works only as a column default, and the sequence can restart from a lower range after a server restart. GUIDs generated in the application must follow SQL Server's byte order to be truly sequential.
