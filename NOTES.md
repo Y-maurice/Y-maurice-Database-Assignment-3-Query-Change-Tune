@@ -60,4 +60,65 @@ The query returns the 15 invoices with the biggest remaining amount (still unpai
 
 
 
+## Task 7 - Make It Faster
 
+I first ran the script from the task that creates the production indexes, so the plans look like the real ones. For each query I compared the plan and the logical reads before and after (`SET STATISTICS IO ON`).
+
+**The common cause:** SQL Server can only seek in an index when the column is compared as it is, because the index is sorted by the column's values. When the column is wrapped in a function, arithmetic or an implicit conversion, SQL Server has to calculate a value for every row, so it scans the whole index. Every fix below keeps the column alone on one side of the comparison. The result stays identical.
+
+### 7.1 - Users registered in March 2026
+![before](screenshots/task07/7.1_before.png) ![after](screenshots/task07/7.1_after.png)
+
+**Problem:** `YEAR(CreatedAtUtc) = 2026 AND MONTH(CreatedAtUtc) = 3` puts functions around the column. SQL Server cannot seek in `IX_Users_CreatedAtUtc`, so the plan shows an Index Scan of the whole index. The row estimate (19,536) was also far from the actual (6,928), because statistics cannot be used through a function
+
+**Fix:** compare the bare column to a range: `CreatedAtUtc >= '2026-03-01' AND CreatedAtUtc < '2026-04-01'`. The end date is exclusive so that all of 31 March is included. The plan changes to an Index Seek and logical reads drop.
+
+### 7.2 - Payments of the last 30 days
+![before](screenshots/task07/7.2_before.png) ![after](screenshots/task07/7.2_after.png)
+
+**Problem:** `DATEDIFF(DAY, PaidAtUtc, SYSUTCDATETIME()) <= 30` applies a function to the column, so `IX_Payments_PaidAtUtc` is scanned in full to return 13,916 rows.
+
+**Fix:** `PaidAtUtc >= DATEADD(DAY, -30, CAST(SYSUTCDATETIME() AS date))`. The calculation moves to the right side and is evaluated once. `CAST ... AS date` keeps the same meaning as `DATEDIFF(DAY, ...)`, which counts calendar days, so the same rows are returned. 
+
+### 7.3 - Last names starting with "Abd"
+![before](screenshots/task07/7.3_before.png) ![after](screenshots/task07/7.3_after.png)
+
+**Problem:** `LEFT(LastName, 3) = N'Abd'` makes SQL Server cut the first 3 characters of every last name before comparing, so `IX_Users_LastName` is scanned in full.
+
+**Fix:** `LastName LIKE N'Abd%'`. The column is untouched and the pattern starts with fixed characters, so SQL Server seeks to the first name starting with "Abd" and reads only that range. Logical reads: FILL. This only works when the fixed part is at the front. A pattern starting with `%` cannot seek.
+
+### 7.4 - Row with Id + 1 = 58001
+![before](screenshots/task07/7.4_before.png) ![after](screenshots/task07/7.4_after.png)
+
+**Problem:** `Id + 1 = 58001` does arithmetic on the column, so SQL Server cannot use the primary key. The plan shows a Clustered Index Scan over about 12 million rows of `AuditLogs` .
+
+**Fix:** do the math myself: `Id = 58000`. Now the column is compared as it is and SQL Server does a Clustered Index Seek that reads one row . Same row.
+
+### 7.5 - Invoice by number (data types)
+![before](screenshots/task07/7.5_before.png) ![after](screenshots/task07/7.5_after.png)
+
+**Problem:** `InvoiceNumber` is `varchar`, but the value was written as `N'...'` (`nvarchar`). `nvarchar` has higher data type precedence, so SQL Server converts the column for every row (`CONVERT_IMPLICIT`). The plan shows a warning on the SELECT operator and cannot do a clean seek on `IX_Invoices_Number`.
+
+**Fix:** write the value as `varchar` (`'LAB-INV-2026-000001'`, no `N`). The types match, so there is no conversion and no warning, and the plan uses an Index Seek . Same row.
+
+### 7.6 - Login screen
+![before](screenshots/task07/7.6_before.png) ![after](screenshots/task07/7.6_after.png)
+
+**Problem:** `UPPER(Email) = UPPER(@Email)` puts a function on the column, so `IX_Users_Email` is scanned in full. It is also unnecessary: the collation of `Email` is `FILL` (case-insensitive), so `=` already ignores case.
+
+**Fix:** `WHERE Email = @Email`. Same row, Index Seek, logical reads: FILL. This is only valid because the collation is case-insensitive. With a case-sensitive collation, removing `UPPER` would change the results.
+
+### 7.7 - Search screen with an optional value
+![before](screenshots/task07/7.7_before.png) ![after](screenshots/task07/7.7_after.png)
+
+**Problem:** `WHERE (@LastName IS NULL OR LastName = @LastName)` must work for any value, including NULL (meaning "show everyone"). One cached plan has to cover both cases, so SQL Server builds a generic plan that scans the index and tests the OR for every row
+
+**Fix:** add `OPTION (RECOMPILE)`. The plan is built for the actual value, the NULL branch disappears, and the query seeks on `IX_Users_LastName`. With a NULL value it still returns everyone. **Trade-off:** the query is compiled on every execution, which is acceptable for a search screen. Another option is two separate statements with `IF @LastName IS NULL ... ELSE ...`.
+
+### 7.8 - One more case: ISNULL around a column
+
+**Problem:** `ISNULL(PaidAtUtc, '19000101') >= '2026-10-01'` wraps the column in a function, so the index on `PaidAtUtc` can only be scanned 
+
+**Fix:** `PaidAtUtc >= '2026-10-01'`. Payments with a NULL date are excluded just as before, because the replacement date was outside the range, so the result is identical.
+
+Other common ways to cause the same problem: a leading wildcard (`LIKE '%x'`)

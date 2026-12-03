@@ -43,7 +43,6 @@ WHERE DATEDIFF(DAY, PaidAtUtc,
 SET STATISTICS IO,TIME OFF;
 
 
---7.2 after
 
 -- 7.2 AFTER
 SET STATISTICS IO,TIME ON;
@@ -59,3 +58,137 @@ WHERE PaidAtUtc >= DATEADD(DAY, -30, CAST(SYSUTCDATETIME() AS date));
 -- (their DATEDIFF is negative, which is <= 30).
 
 SET STATISTICS IO,TIME OFF;
+
+
+--7.3 before
+
+SET STATISTICS IO,TIME ON;
+
+-- last names starting with "Abd"
+SELECT Id, FirstName, LastName
+FROM [identity].Users
+WHERE LEFT(LastName, 3) = N'Abd';
+
+SET STATISTICS IO,TIME OFF;
+
+
+-- 7.3 after
+SET STATISTICS IO,TIME ON;
+
+SELECT Id, FirstName, LastName
+FROM [identity].Users
+WHERE LastName LIKE N'Abd%';
+
+SET STATISTICS IO,TIME OFF;
+
+
+-- 7.4 before
+SET STATISTICS IO,TIME ON;
+
+SELECT *
+FROM operations.AuditLogs
+WHERE Id + 1 = 50001;
+
+SET STATISTICS IO,TIME OFF;
+
+-- 7.4 after
+SET STATISTICS IO,TIME ON;
+
+SELECT *
+FROM operations.AuditLogs
+WHERE Id = 50000;
+
+-- instead of calculating Id + 1 for 12 million rows.
+
+SET STATISTICS IO,TIME OFF;
+
+-- 7.5 before 
+
+SET STATISTICS IO,TIME ON;
+
+SELECT Id, TotalAmount, PaidAmount
+FROM finance.Invoices
+WHERE InvoiceNumber
+      = N'LAB-INV-2026-000001';
+
+SET STATISTICS IO,TIME OFF;
+
+
+-- 7.5 after
+SET STATISTICS IO,TIME ON;
+
+
+SELECT Id, TotalAmount, PaidAmount
+FROM finance.Invoices
+WHERE InvoiceNumber = 'LAB-INV-2026-000001';
+-- No N prefix: the value is now varchar, the same type as the column.
+-- With matching types, there is no conversion and the index can be seeked directly.
+
+
+SET STATISTICS IO,TIME OFF;
+
+--7.6 before
+SET STATISTICS IO,TIME ON;
+
+-- login screen
+DECLARE @Email NVARCHAR(320) = N'leo.alexander.005@faculty.northbridge.edu';
+SELECT Id, FirstName, LastName
+FROM [identity].Users
+WHERE UPPER(Email) = UPPER(@Email);
+
+
+SET STATISTICS IO,TIME OFF;
+
+
+-- 7.6 AFTER
+SET STATISTICS IO,TIME ON;
+
+
+DECLARE @Email2 NVARCHAR(320) = N'leo.alexander.005@faculty.northbridge.edu';
+SELECT Id, FirstName, LastName
+FROM [identity].Users
+WHERE Email = @Email2;
+-- UPPER() on both sides was doing nothing useful, but UPPER(Email) is a function on the column,
+-- which forces a scan
+
+SET STATISTICS IO,TIME OFF;
+
+
+
+--7.7 before
+
+
+-- search screen: NULL when the box is empty
+DECLARE @LastName NVARCHAR(100) = N'Hassan';
+SELECT Id, FirstName, Email
+FROM [identity].Users
+WHERE (@LastName IS NULL
+OR LastName = @LastName);
+
+-- 7.7 AFTER
+DECLARE @LastName2 NVARCHAR(100) = N'Hassan';
+SELECT Id, FirstName, Email
+FROM [identity].Users
+WHERE (@LastName2 IS NULL OR LastName = @LastName2)
+OPTION (RECOMPILE);
+-- One cached plan has to work for every value, including NULL ("show everyone"),
+-- so SQL Server builds a generic plan that scans the index and tests the OR for every row.
+-- OPTION (RECOMPILE) builds the plan for this execution, when it already knows @LastName = 'Hassan'.
+-- It removes the "@LastName IS NULL" branch and seeks on IX_Users_LastName.
+-- With NULL it still works: the plan is built for "no filter" and returns everyone.
+
+
+-- 7.8 before (slow): payments since 1 October, treating a missing date as very old
+SELECT Id, InvoiceId, Amount
+FROM finance.Payments
+WHERE ISNULL(PaidAtUtc, '19000101') >= '2026-10-01';
+
+-- 7.8 AFTER
+SELECT Id, InvoiceId, Amount
+FROM finance.Payments
+WHERE PaidAtUtc >= '2026-10-01';
+-- A row with PaidAtUtc = NULL fails this comparison, exactly as a 1900 date failed the original,
+-- so the result is identical.
+-- The column is now alone, so SQL Server can seek in IX_Payments_PaidAtUtc
+-- (it includes InvoiceId and Amount).
+
