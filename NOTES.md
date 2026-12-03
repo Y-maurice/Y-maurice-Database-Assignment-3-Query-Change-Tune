@@ -129,6 +129,41 @@ Other common ways to cause the same problem: a leading wildcard (`LIKE '%x'`)
 In this demo I loaded 2,000,000 rows from `assessment.AttemptAnswers` into a table variable and ran a `ROW_NUMBER() OVER (ORDER BY AnsweredAtUtc, Id)` query, which forces a Sort on columns with no index. A table variable has no statistics, so SQL Server estimated **1 row** while **2,000,000 rows** actually arrived. A sort's memory grant is decided before the query starts, based on the estimated row count, and it cannot grow while the query runs. The optimizer therefore granted the minimum memory, the sort ran out of it, and the Sort operator showed a warning that it used tempdb to spill data during execution. The **spill level** shows how bad the spill was. Level 1 means the sort wrote sorted chunks to tempdb and merged them in a single pass. Level 2 or higher means even those chunks were too large, so SQL Server had to split and re-read the data repeatedly, which is much slower. A spill is slow because memory works in nanoseconds while tempdb is on disk, so every spilled page costs a disk write and a disk read, and it competes with other queries using tempdb. To fix it, I replaced the table variable with a `#temp` table. A temp table has statistics and the plan is recompiled after the load, so the optimizer estimated about 2,000,000 rows, granted enough memory, and the sort finished in RAM with no warning. Other fixes are `OPTION (RECOMPILE)`, an index that already provides the sort order so no Sort is needed, or selecting fewer and narrower columns so each sorted row is smaller.
 
 
+## Task 9: One of Each
+
+### Part A: DISTINCT on a column with no index
+
+I ran `SELECT DISTINCT QuestionId FROM #Answers` on the 2,000,000-row heap from Task 8. The table has no index, so SQL Server scanned the whole table and used **Hash Match (Aggregate)** to remove duplicates. The plan was Table Scan (2,000,000 rows) → Hash Match (Aggregate) → Parallelism (Gather Streams), and it returned 1,200 distinct values.
+
+**How Hash Match (Aggregate) works:** for each row it reads, SQL Server computes a hash of `QuestionId` and looks it up in a hash table in memory. If the value is already there, the row is a duplicate and is discarded. If not, the value is added. After all 2,000,000 rows are read, the hash table holds one entry per distinct value, and that is the output. It works on unsorted data, which is why the optimizer picks it when there is no index. The cost is memory: the table grows with the number of **distinct** values, not with the number of rows, and it can spill to tempdb if the memory grant is too small (as in Task 8). Here there were only 1,200 distinct values, so the hash table was tiny.
+
+### Part B: the cheaper way, Stream Aggregate
+
+SQL Server has a cheaper way to remove duplicates: **Stream Aggregate**. It was not used in Part A because the data was not sorted. After I created a nonCLUSTERED index on `QuestionId`, the same query used it. The plan became Index Scan (IX_Answers_QuestionId) → Stream Aggregate → Parallelism (Repartition Streams) → Stream Aggregate → Parallelism (Gather Streams).
+
+**How Stream Aggregate works:** the rows arrive already sorted by `QuestionId`, so all copies of a value sit next to each other. The operator only remembers the previous value. If the new row equals it, the row is a duplicate and is skipped. If it is different, a new group starts and the value is output. There is no hash table and no large memory grant, so it cannot spill, and it can return rows as it goes instead of waiting for all the input.
+
+**Why there are two Stream Aggregates in my plan:** the plan is parallel. Each thread removes duplicates in its own sorted slice (the first Stream Aggregate). The same value can appear in several threads, so the rows are repartitioned by `QuestionId`, and a second Stream Aggregate removes the leftovers. This is also why the first one outputs 1,218 rows while the final result is 1,200.
+
+**What the data needs for SQL Server to use it:** the input must already be sorted on the DISTINCT column, in practice an index whose leading key is that column. On a heap, SQL Server would have to add a Sort first, and sorting 2,000,000 rows costs more than hashing them, so it picks Hash Match.
+
+**Observation from my run:** the Stream Aggregate plan was not faster in elapsed time. The operators took about 0.09 s, compared with about 0.045 s for the hash plan. With only 1,200 distinct values, the hash table is so small that hashing is almost free, and both plans have to read all 2,000,000 rows anyway (the scan is 93-96% of the cost in both). The benefit of Stream Aggregate is that it needs no memory grant for a hash table and cannot spill. That matters when the column has millions of distinct values, not 1,200.
+
+### Part C: DISTINCT on a column that is already unique
+
+`Id` is unique in the data, but `#Answers` has no constraint saying so. SQL Server does not inspect the data to find out, so it must assume duplicates might exist. `SELECT DISTINCT Id FROM #Answers` therefore used Table Scan → Hash Match (Aggregate) with 2,000,000 distinct values, and the hash table is far larger than in Part A.
+
+I then added a primary key on `Id` (`ALTER TABLE #Answers ADD CONSTRAINT PK_Answers PRIMARY KEY CLUSTERED (Id)`) and ran the same query again. The plan was only a **Clustered Index Scan**, with no Hash Match and no Stream Aggregate. The primary key guarantees every `Id` appears exactly once, so DISTINCT cannot remove anything. The optimizer knows this and removes the duplicate-removal step from the plan entirely, so the query costs the same as a plain `SELECT Id`.
+
+### Summary
+
+| Situation | Operator | Why |
+|---|---|---|
+| No index, unsorted data | Hash Match (Aggregate) | Works on unsorted data, but uses memory for a hash table |
+| Index sorted on the column | Stream Aggregate | Duplicates are adjacent, no hash table, no memory grant, cannot spill |
+| Column guaranteed unique (PK) | None (plain scan) | DISTINCT has nothing to remove, so the step is dropped |
+
+
 ## Task 10 - Numbers or GUIDs for ids?
 
  use numbers (`int` / `bigint IDENTITY` or a SEQUENCE) as the default. Use GUIDs when ids must be created outside the database or must be globally unique (between many servers), and then use sequential ones.
