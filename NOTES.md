@@ -124,6 +124,11 @@ I first ran the script from the task that creates the production indexes, so the
 Other common ways to cause the same problem: a leading wildcard (`LIKE '%x'`)
 
 
+## Task 8: When the Estimate Is Wrong
+
+In this demo I loaded 2,000,000 rows from `assessment.AttemptAnswers` into a table variable and ran a `ROW_NUMBER() OVER (ORDER BY AnsweredAtUtc, Id)` query, which forces a Sort on columns with no index. A table variable has no statistics, so SQL Server estimated **1 row** while **2,000,000 rows** actually arrived. A sort's memory grant is decided before the query starts, based on the estimated row count, and it cannot grow while the query runs. The optimizer therefore granted the minimum memory, the sort ran out of it, and the Sort operator showed a warning that it used tempdb to spill data during execution. The **spill level** shows how bad the spill was. Level 1 means the sort wrote sorted chunks to tempdb and merged them in a single pass. Level 2 or higher means even those chunks were too large, so SQL Server had to split and re-read the data repeatedly, which is much slower. A spill is slow because memory works in nanoseconds while tempdb is on disk, so every spilled page costs a disk write and a disk read, and it competes with other queries using tempdb. To fix it, I replaced the table variable with a `#temp` table. A temp table has statistics and the plan is recompiled after the load, so the optimizer estimated about 2,000,000 rows, granted enough memory, and the sort finished in RAM with no warning. Other fixes are `OPTION (RECOMPILE)`, an index that already provides the sort order so no Sort is needed, or selecting fewer and narrower columns so each sorted row is smaller.
+
+
 ## Task 10 - Numbers or GUIDs for ids?
 
  use numbers (`int` / `bigint IDENTITY` or a SEQUENCE) as the default. Use GUIDs when ids must be created outside the database or must be globally unique (between many servers), and then use sequential ones.
